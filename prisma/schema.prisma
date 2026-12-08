@@ -80,6 +80,9 @@ model Client {
   email         String
   address       String
   phone         String
+  // Observação fixa sobre o cliente (preferências, combinados). Pré-preenche o
+  // campo "Observação do Cliente" ao criar um pedido para ele.
+  observation   String? @db.Text
   active        Boolean @default(true)
 
   sellerId      Int?

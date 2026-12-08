@@ -9,7 +9,7 @@ router.use(authenticateToken);
 
 // Criar cliente (vinculado ao vendedor autenticado)
 router.post("/", async (req: any, res: any) => {
-  const { companyName, cnpj, stateInscr, email, address, phone } = req.body;
+  const { companyName, cnpj, stateInscr, email, address, phone, observation } = req.body;
   const sellerId = req.user.sellerId;
 
   if (!companyName?.trim() || !cnpj?.trim() || !email?.trim() || !phone?.trim() || !address?.trim()) {
@@ -20,7 +20,7 @@ router.post("/", async (req: any, res: any) => {
 
   try {
     const client = await prisma.client.create({
-      data: { companyName, cnpj, stateInscr, email, address, phone, sellerId },
+      data: { companyName, cnpj, stateInscr, email, address, phone, observation: observation?.trim() || null, sellerId },
     });
     res.status(201).json(client);
   } catch (error: any) {
@@ -37,7 +37,7 @@ router.post("/", async (req: any, res: any) => {
 router.put("/:id", async (req: any, res: any) => {
   const { id } = req.params;
   const sellerId = req.user.sellerId;
-  const { companyName, cnpj, stateInscr, email, address, phone } = req.body;
+  const { companyName, cnpj, stateInscr, email, address, phone, observation } = req.body;
 
   if (!Number.isInteger(Number(id))) {
     return res.status(400).json({ message: "Identificador de cliente inválido." });
@@ -56,7 +56,7 @@ router.put("/:id", async (req: any, res: any) => {
 
     const client = await prisma.client.update({
       where: { id: Number(id) },
-      data: { companyName, cnpj, stateInscr, email, address, phone },
+      data: { companyName, cnpj, stateInscr, email, address, phone, observation: observation?.trim() || null },
     });
     res.json(client);
   } catch (error: any) {
