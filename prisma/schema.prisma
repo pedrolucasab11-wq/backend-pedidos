@@ -18,8 +18,13 @@ model Seller {
   // opcional pois nem todo vendedor tem uma representação formalmente registrada.
   representation String?
   logo     String? @default("")
-  password String 
+  password String
+  // Último número sequencial de pedido emitido para este vendedor. É
+  // incrementado atomicamente a cada novo pedido, então a numeração nunca
+  // se repete nem "volta", mesmo que um pedido seja excluído depois.
+  orderCounter Int @default(0)
   orders   Order[]
+  commissions Commission[]
   factories Factory[]
   clients   Client[]
 }
@@ -59,6 +64,7 @@ model Factory {
 
   orders   Order[]
   products Product[]
+  commissions Commission[]
 
   // CNPJ único apenas dentro das fábricas de um mesmo vendedor, nunca globalmente.
   @@unique([sellerId, cnpj], name: "sellerId_cnpj")
@@ -124,7 +130,9 @@ model Order {
   // uma observação geral do pedido em si.
   clientObservation String? @db.Text
   description   String?     // Descrição opcional
-  orderNumber   String      // Número do pedido
+  orderNumber   String      // Número exibido, sequencial por vendedor (0001, 0002...)
+  // Número sequencial puro (1, 2, 3...), usado para ordenar. Único por vendedor.
+  orderSeq      Int         @default(0)
   freightType   String?
 
   seller        Seller      @relation(fields: [sellerId], references: [id])
@@ -132,6 +140,24 @@ model Order {
   client        Client      @relation(fields: [clientId], references: [id])
 
   items         OrderItem[]
+
+  @@unique([sellerId, orderSeq], name: "sellerId_orderSeq")
+}
+
+// Percentual de comissão do vendedor sobre as vendas de cada fábrica.
+// Sem registro = comissão ainda não definida para aquela fábrica.
+model Commission {
+  id         Int      @id @default(autoincrement())
+  sellerId   Int
+  factoryId  Int
+  // Percentual de 0 a 100 (ex: 5 ou 7.5).
+  percentage Float
+  updatedAt  DateTime @updatedAt
+
+  seller     Seller   @relation(fields: [sellerId], references: [id])
+  factory    Factory  @relation(fields: [factoryId], references: [id])
+
+  @@unique([sellerId, factoryId], name: "sellerId_factoryId")
 }
 
 

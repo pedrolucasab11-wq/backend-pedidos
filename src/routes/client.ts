@@ -74,7 +74,7 @@ router.get("/", async (req: any, res: any) => {
   try {
     const clients = await prisma.client.findMany({
       where: { sellerId },
-      orderBy: { id: "desc" },
+      orderBy: { companyName: "asc" },
     });
     res.json(clients);
   } catch (error) {

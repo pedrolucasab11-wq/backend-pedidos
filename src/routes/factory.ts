@@ -161,7 +161,7 @@ router.get("/", async (req: any, res: any) => {
       include: {
         _count: { select: { products: true } },
       },
-      orderBy: { id: "desc" },
+      orderBy: { name: "asc" },
     });
 
     res.json(factories);
@@ -252,7 +252,7 @@ router.get("/:id", async (req: any, res: any) => {
   try {
     const factory = await prisma.factory.findFirst({
       where: { id: Number(id), sellerId },
-      include: { products: true },
+      include: { products: { orderBy: { name: "asc" } } },
     });
 
     if (!factory) {

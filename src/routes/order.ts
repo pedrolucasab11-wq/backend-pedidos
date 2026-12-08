@@ -10,17 +10,10 @@ const router = Router();
 // obviamente inválidas antes de tentar o envio via SMTP).
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-// Número do pedido curto e fácil de localizar/dizer em voz alta na hora de
-// "dar baixa": prefixo PED + data (AAMMDD) + 4 dígitos aleatórios.
-// Ex: PED-260827-4821 (bem mais curto que o formato anterior, que incluía
-// o horário completo: ORDER-20260827160357-2828).
-function generateOrderNumber() {
-  const datePart = new Date()
-    .toISOString()
-    .replace(/[-:.TZ]/g, "")
-    .slice(2, 8); // AAMMDD
-  const random = Math.floor(1000 + Math.random() * 9000);
-  return `PED-${datePart}-${random}`;
+// Número do pedido sequencial por vendedor, com 4 dígitos: 0001, 0002, 0003...
+// (passa de 9999 naturalmente para 10000, 10001...).
+function formatOrderNumber(seq: number) {
+  return String(seq).padStart(4, "0");
 }
 
 // Formas de pagamento que costumam ter prazo/parcelamento em dias (ex: boleto
@@ -113,41 +106,53 @@ router.post("/", authenticateToken, async (req: any, res: any) => {
       return res.status(400).json({ message: "Um dos produtos selecionados não pertence a esta fábrica." });
     }
 
-    const orderNumber = generateOrderNumber();
     // O prazo só é relevante para pagamentos parcelados (boleto/prazo); em
     // outras formas de pagamento ele é ignorado, mesmo que enviado por engano.
     const resolvedPaymentTerms = isInstallmentPayment(paymentMethod)
       ? paymentTerms?.trim() || null
       : null;
 
-    const order = await prisma.order.create({
-      data: {
-        sellerId,
-        factoryId,
-        clientId,
-        paymentMethod,
-        paymentTerms: resolvedPaymentTerms,
-        buyerName,
-        buyerPhone,
-        sellerName: sellerName?.trim() || null,
-        clientObservation: clientObservation?.trim() || null,
-        description,
-        freightType,
-        orderNumber,
-        items: {
-          create: products.map((item: any) => ({
-            productId: item.productId,
-            type: item.type,
-            observation: item.observation,
-            discount: item.discount,
-            quantity: Number(item.quantity),
-            unitPrice: Number(item.unitPrice),
-          })),
+    // O número sequencial é reservado dentro da mesma transação que cria o
+    // pedido: o UPDATE com increment trava a linha do vendedor, então dois
+    // pedidos simultâneos nunca recebem o mesmo número, e se a criação falhar
+    // o contador volta atrás (sem "buracos" por erro).
+    const order = await prisma.$transaction(async (tx) => {
+      const { orderCounter } = await tx.seller.update({
+        where: { id: sellerId },
+        data: { orderCounter: { increment: 1 } },
+        select: { orderCounter: true },
+      });
+
+      return tx.order.create({
+        data: {
+          sellerId,
+          factoryId,
+          clientId,
+          paymentMethod,
+          paymentTerms: resolvedPaymentTerms,
+          buyerName,
+          buyerPhone,
+          sellerName: sellerName?.trim() || null,
+          clientObservation: clientObservation?.trim() || null,
+          description,
+          freightType,
+          orderSeq: orderCounter,
+          orderNumber: formatOrderNumber(orderCounter),
+          items: {
+            create: products.map((item: any) => ({
+              productId: item.productId,
+              type: item.type,
+              observation: item.observation,
+              discount: item.discount,
+              quantity: Number(item.quantity),
+              unitPrice: Number(item.unitPrice),
+            })),
+          },
         },
-      },
-      include: {
-        items: { include: { product: true } },
-      },
+        include: {
+          items: { include: { product: true } },
+        },
+      });
     });
 
     res.status(201).json(order);
@@ -174,9 +179,8 @@ router.get("/", authenticateToken, async (req: any, res: any) => {
         factory: true,
         client: true,
       },
-      orderBy: {
-        createdAt: "desc",
-      },
+      // Mais recente primeiro, pelo número sequencial (maior número no topo).
+      orderBy: [{ orderSeq: "desc" }, { id: "desc" }],
     });
     res.json(orders);
   } catch (error) {
@@ -345,6 +349,35 @@ router.put("/:id", authenticateToken, async (req: any, res: any) => {
   } catch (error) {
     console.error("Erro ao atualizar pedido:", error);
     res.status(500).json({ message: "Erro ao atualizar pedido. Tente novamente em alguns instantes." });
+  }
+});
+
+// Exclui definitivamente um pedido (e seus itens) do vendedor autenticado.
+// O número do pedido excluído não é reaproveitado: o próximo pedido continua
+// a sequência normalmente.
+router.delete("/:id", authenticateToken, async (req: any, res: any) => {
+  const sellerId = req.user.sellerId;
+  const orderId = Number(req.params.id);
+
+  if (!Number.isInteger(orderId) || orderId <= 0) {
+    return res.status(400).json({ message: "Identificador de pedido inválido." });
+  }
+
+  try {
+    const existing = await prisma.order.findFirst({ where: { id: orderId, sellerId } });
+    if (!existing) {
+      return res.status(404).json({ message: "Pedido não encontrado." });
+    }
+
+    await prisma.$transaction([
+      prisma.orderItem.deleteMany({ where: { orderId } }),
+      prisma.order.delete({ where: { id: orderId } }),
+    ]);
+
+    res.status(204).send();
+  } catch (error) {
+    console.error("Erro ao excluir pedido:", error);
+    res.status(500).json({ message: "Erro ao excluir pedido. Tente novamente em alguns instantes." });
   }
 });
 
