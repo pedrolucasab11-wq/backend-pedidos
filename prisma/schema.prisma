@@ -23,6 +23,8 @@ model Seller {
   // incrementado atomicamente a cada novo pedido, então a numeração nunca
   // se repete nem "volta", mesmo que um pedido seja excluído depois.
   orderCounter Int @default(0)
+  // Meta de vendas mensal (R$), opcional. Usada no dashboard.
+  monthlyGoal Float?
   orders   Order[]
   commissions Commission[]
   factories Factory[]
@@ -140,6 +142,15 @@ model Order {
   client        Client      @relation(fields: [clientId], references: [id])
 
   items         OrderItem[]
+  installments  OrderInstallment[]
+
+  // Percentual de comissão "congelado" no momento da venda (a fábrica pode
+  // mudar o percentual depois sem alterar vendas antigas). Nulo = sem comissão.
+  commissionPercent Float?
+  // Quando o vendedor marcou a comissão deste pedido como recebida.
+  commissionPaidAt  DateTime?
+  // Lixeira: pedido excluído fica oculto, mas pode ser restaurado.
+  deletedAt         DateTime?
 
   @@unique([sellerId, orderSeq], name: "sellerId_orderSeq")
 }
@@ -176,4 +187,19 @@ model OrderItem {
 
   order      Order   @relation(fields: [orderId], references: [id])
   product    Product @relation(fields: [productId], references: [id])
+}
+
+// Parcela a receber de um pedido (ex: boleto 30/60/90 gera 3 parcelas).
+model OrderInstallment {
+  id       Int       @id @default(autoincrement())
+  orderId  Int
+  number   Int
+  dueDate  DateTime
+  amount   Float
+  paidAt   DateTime?
+
+  order    Order     @relation(fields: [orderId], references: [id])
+
+  @@index([orderId])
+  @@index([dueDate])
 }

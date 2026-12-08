@@ -68,7 +68,7 @@ router.get("/me", authenticateToken, async (req: any, res: any) => {
   try {
     const seller = await prisma.seller.findUnique({
       where: { id: req.user.sellerId },
-      select: { id: true, name: true, email: true, phone: true, representation: true, logo: true },
+      select: { id: true, name: true, email: true, phone: true, representation: true, logo: true, monthlyGoal: true },
     });
 
     if (!seller) {
@@ -118,13 +118,36 @@ router.put("/me", authenticateToken, async (req: any, res: any) => {
     const seller = await prisma.seller.update({
       where: { id: sellerId },
       data,
-      select: { id: true, name: true, email: true, phone: true, representation: true, logo: true },
+      select: { id: true, name: true, email: true, phone: true, representation: true, logo: true, monthlyGoal: true },
     });
 
     res.json({ ...seller, phones: seller.phone.split(PHONE_SEPARATOR) });
   } catch (error) {
     console.error("Erro ao atualizar perfil do vendedor:", error);
     res.status(500).json({ message: "Erro ao atualizar perfil. Tente novamente em alguns instantes." });
+  }
+});
+
+// Define (ou remove, com null) a meta de vendas mensal do vendedor autenticado.
+router.patch("/me/goal", authenticateToken, async (req: any, res: any) => {
+  const sellerId = req.user.sellerId;
+  const raw = req.body.monthlyGoal;
+  const goal = raw === null || raw === "" || raw === undefined ? null : Number(raw);
+
+  if (goal !== null && (!Number.isFinite(goal) || goal < 0 || goal > 999_999_999)) {
+    return res.status(400).json({ message: "Informe uma meta válida (número maior ou igual a zero)." });
+  }
+
+  try {
+    const seller = await prisma.seller.update({
+      where: { id: sellerId },
+      data: { monthlyGoal: goal === 0 ? null : goal },
+      select: { monthlyGoal: true },
+    });
+    res.json(seller);
+  } catch (error) {
+    console.error("Erro ao salvar meta mensal:", error);
+    res.status(500).json({ message: "Erro ao salvar a meta. Tente novamente em alguns instantes." });
   }
 });
 

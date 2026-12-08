@@ -1,31 +1,33 @@
 import { Router } from "express";
 import prisma from "../lib/prisma";
 import { authenticateToken } from "../middlewares/authMiddleware";
-import { applyCascadeDiscount } from "../lib/discount";
+import { calcOrderTotal, round2 } from "../lib/installments";
 
 const router = Router();
 
 router.use(authenticateToken);
 
-const round2 = (value: number) => Math.round(value * 100) / 100;
+// Converte "AAAA-MM" em intervalo de datas; sem mês, não filtra.
+function parseMonth(month: unknown): { gte: Date; lt: Date } | undefined | "invalid" {
+  if (typeof month !== "string" || !month) return undefined;
+  const match = /^(\d{4})-(\d{2})$/.exec(month);
+  const monthNumber = match ? Number(match[2]) : 0;
+  if (!match || monthNumber < 1 || monthNumber > 12) return "invalid";
+  const year = Number(match[1]);
+  return { gte: new Date(year, monthNumber - 1, 1), lt: new Date(year, monthNumber, 1) };
+}
 
-// Lista todas as fábricas do vendedor (ordem alfabética) com o percentual de
-// comissão cadastrado e, a partir das vendas, quanto de comissão isso rende.
-// Filtro opcional ?month=AAAA-MM restringe as vendas àquele mês; sem ele,
-// considera todos os pedidos.
+// Comissão de um pedido: usa o percentual congelado no pedido (não o atual da fábrica).
+const commissionOf = (total: number, percent: number | null) =>
+  percent === null ? 0 : round2((total * percent) / 100);
+
+// Resumo por fábrica: percentual atual cadastrado + vendas e comissões (pelos
+// percentuais congelados em cada pedido) no período. ?month=AAAA-MM opcional.
 router.get("/", async (req: any, res: any) => {
   const sellerId = req.user.sellerId;
-  const month = typeof req.query.month === "string" ? req.query.month : "";
-
-  let createdAt: { gte: Date; lt: Date } | undefined;
-  if (month) {
-    const match = /^(\d{4})-(\d{2})$/.exec(month);
-    const monthNumber = match ? Number(match[2]) : 0;
-    if (!match || monthNumber < 1 || monthNumber > 12) {
-      return res.status(400).json({ message: "Mês inválido. Use o formato AAAA-MM." });
-    }
-    const year = Number(match[1]);
-    createdAt = { gte: new Date(year, monthNumber - 1, 1), lt: new Date(year, monthNumber, 1) };
+  const range = parseMonth(req.query.month);
+  if (range === "invalid") {
+    return res.status(400).json({ message: "Mês inválido. Use o formato AAAA-MM." });
   }
 
   try {
@@ -37,9 +39,11 @@ router.get("/", async (req: any, res: any) => {
       }),
       prisma.commission.findMany({ where: { sellerId } }),
       prisma.order.findMany({
-        where: { sellerId, ...(createdAt ? { createdAt } : {}) },
+        where: { sellerId, deletedAt: null, ...(range ? { createdAt: range } : {}) },
         select: {
           factoryId: true,
+          commissionPercent: true,
+          commissionPaidAt: true,
           items: { select: { quantity: true, unitPrice: true, discount: true } },
         },
       }),
@@ -47,41 +51,93 @@ router.get("/", async (req: any, res: any) => {
 
     const percentageByFactory = new Map(commissions.map((c) => [c.factoryId, c.percentage]));
 
-    const salesByFactory = new Map<number, { total: number; count: number }>();
+    const stats = new Map<number, { sales: number; count: number; commission: number; received: number }>();
     for (const order of orders) {
-      const orderTotal = order.items.reduce(
-        (sum, item) => sum + item.quantity * applyCascadeDiscount(item.unitPrice, item.discount),
-        0
-      );
-      const current = salesByFactory.get(order.factoryId) ?? { total: 0, count: 0 };
-      current.total += orderTotal;
+      const total = calcOrderTotal(order.items);
+      const commission = commissionOf(total, order.commissionPercent);
+      const current = stats.get(order.factoryId) ?? { sales: 0, count: 0, commission: 0, received: 0 };
+      current.sales += total;
       current.count += 1;
-      salesByFactory.set(order.factoryId, current);
+      current.commission += commission;
+      if (order.commissionPaidAt) current.received += commission;
+      stats.set(order.factoryId, current);
     }
 
-    const rows = factories.map((factory) => {
-      const percentage = percentageByFactory.get(factory.id) ?? null;
-      const sales = salesByFactory.get(factory.id) ?? { total: 0, count: 0 };
-      return {
-        factoryId: factory.id,
-        name: factory.name,
-        logo: factory.logo,
-        active: factory.active,
-        percentage,
-        ordersCount: sales.count,
-        salesTotal: round2(sales.total),
-        commissionTotal: percentage === null ? 0 : round2((sales.total * percentage) / 100),
-      };
-    });
-
-    res.json(rows);
+    res.json(
+      factories.map((factory) => {
+        const s = stats.get(factory.id) ?? { sales: 0, count: 0, commission: 0, received: 0 };
+        return {
+          factoryId: factory.id,
+          name: factory.name,
+          logo: factory.logo,
+          active: factory.active,
+          percentage: percentageByFactory.get(factory.id) ?? null,
+          ordersCount: s.count,
+          salesTotal: round2(s.sales),
+          commissionTotal: round2(s.commission),
+          receivedTotal: round2(s.received),
+          pendingTotal: round2(s.commission - s.received),
+        };
+      })
+    );
   } catch (error) {
     console.error("Erro ao listar comissões:", error);
     res.status(500).json({ message: "Erro ao listar comissões. Tente novamente em alguns instantes." });
   }
 });
 
-// Cadastra ou atualiza o percentual de comissão de uma fábrica.
+// Comissão pedido a pedido (com status de recebida), para conferência e relatório.
+// ?month=AAAA-MM opcional.
+router.get("/orders", async (req: any, res: any) => {
+  const sellerId = req.user.sellerId;
+  const range = parseMonth(req.query.month);
+  if (range === "invalid") {
+    return res.status(400).json({ message: "Mês inválido. Use o formato AAAA-MM." });
+  }
+
+  try {
+    const orders = await prisma.order.findMany({
+      where: { sellerId, deletedAt: null, ...(range ? { createdAt: range } : {}) },
+      select: {
+        id: true,
+        orderNumber: true,
+        orderSeq: true,
+        createdAt: true,
+        commissionPercent: true,
+        commissionPaidAt: true,
+        factory: { select: { id: true, name: true } },
+        client: { select: { companyName: true } },
+        items: { select: { quantity: true, unitPrice: true, discount: true } },
+      },
+      orderBy: [{ orderSeq: "desc" }, { id: "desc" }],
+    });
+
+    res.json(
+      orders.map((o) => {
+        const total = calcOrderTotal(o.items);
+        return {
+          orderId: o.id,
+          orderNumber: o.orderNumber,
+          createdAt: o.createdAt,
+          factoryId: o.factory.id,
+          factoryName: o.factory.name,
+          clientName: o.client.companyName,
+          total,
+          percentage: o.commissionPercent,
+          commission: commissionOf(total, o.commissionPercent),
+          paidAt: o.commissionPaidAt,
+        };
+      })
+    );
+  } catch (error) {
+    console.error("Erro ao listar comissões por pedido:", error);
+    res.status(500).json({ message: "Erro ao listar comissões. Tente novamente em alguns instantes." });
+  }
+});
+
+// Cadastra ou atualiza o percentual de comissão de uma fábrica. O novo valor
+// vale para pedidos futuros e para pedidos que ainda não tinham percentual;
+// pedidos que já tinham percentual congelado não são alterados.
 router.put("/:factoryId", async (req: any, res: any) => {
   const sellerId = req.user.sellerId;
   const factoryId = Number(req.params.factoryId);
@@ -105,11 +161,17 @@ router.put("/:factoryId", async (req: any, res: any) => {
     }
 
     const rounded = round2(percentage);
-    const commission = await prisma.commission.upsert({
-      where: { sellerId_factoryId: { sellerId, factoryId } },
-      update: { percentage: rounded },
-      create: { sellerId, factoryId, percentage: rounded },
-    });
+    const [commission] = await prisma.$transaction([
+      prisma.commission.upsert({
+        where: { sellerId_factoryId: { sellerId, factoryId } },
+        update: { percentage: rounded },
+        create: { sellerId, factoryId, percentage: rounded },
+      }),
+      prisma.order.updateMany({
+        where: { sellerId, factoryId, commissionPercent: null },
+        data: { commissionPercent: rounded },
+      }),
+    ]);
 
     res.json(commission);
   } catch (error) {
@@ -118,7 +180,7 @@ router.put("/:factoryId", async (req: any, res: any) => {
   }
 });
 
-// Remove o percentual de comissão de uma fábrica (volta a "não definida").
+// Remove o percentual de comissão de uma fábrica (pedidos antigos mantêm o que já tinham).
 router.delete("/:factoryId", async (req: any, res: any) => {
   const sellerId = req.user.sellerId;
   const factoryId = Number(req.params.factoryId);

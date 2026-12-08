@@ -3,6 +3,7 @@ import prisma from "../lib/prisma";
 import { authenticateToken } from "../middlewares/authMiddleware";
 import { sendMail, isMailerConfigured } from "../lib/mailer";
 import { generateOrderPdfBuffer } from "../lib/orderPdf";
+import { syncInstallments } from "../lib/installments";
 
 const router = Router();
 
@@ -123,11 +124,17 @@ router.post("/", authenticateToken, async (req: any, res: any) => {
         select: { orderCounter: true },
       });
 
-      return tx.order.create({
+      // Congela o percentual de comissão vigente da fábrica neste pedido.
+      const commission = await tx.commission.findUnique({
+        where: { sellerId_factoryId: { sellerId, factoryId } },
+      });
+
+      const created = await tx.order.create({
         data: {
           sellerId,
           factoryId,
           clientId,
+          commissionPercent: commission?.percentage ?? null,
           paymentMethod,
           paymentTerms: resolvedPaymentTerms,
           buyerName,
@@ -153,6 +160,9 @@ router.post("/", authenticateToken, async (req: any, res: any) => {
           items: { include: { product: true } },
         },
       });
+
+      await syncInstallments(tx, created.id);
+      return created;
     });
 
     res.status(201).json(order);
@@ -168,7 +178,7 @@ router.get("/", authenticateToken, async (req: any, res: any) => {
 
   try {
     const orders = await prisma.order.findMany({
-      where: { sellerId },
+      where: { sellerId, deletedAt: null },
       include: {
         items: {
           include: {
@@ -200,7 +210,7 @@ router.get("/:id", authenticateToken, async (req: any, res: any) => {
 
   try {
     const order = await prisma.order.findFirst({
-      where: { id: orderId, sellerId },
+      where: { id: orderId, sellerId, deletedAt: null },
       include: {
         items: { include: { product: true } },
         seller: { select: { id: true, name: true, email: true, phone: true, logo: true } },
@@ -279,7 +289,7 @@ router.put("/:id", authenticateToken, async (req: any, res: any) => {
   }
 
   try {
-    const existingOrder = await prisma.order.findFirst({ where: { id: orderId, sellerId } });
+    const existingOrder = await prisma.order.findFirst({ where: { id: orderId, sellerId, deletedAt: null } });
     if (!existingOrder) {
       return res.status(404).json({ message: "Pedido não encontrado." });
     }
@@ -314,7 +324,7 @@ router.put("/:id", authenticateToken, async (req: any, res: any) => {
     const updatedOrder = await prisma.$transaction(async (tx) => {
       await tx.orderItem.deleteMany({ where: { orderId } });
 
-      return tx.order.update({
+      const updated = await tx.order.update({
         where: { id: orderId },
         data: {
           clientId,
@@ -343,6 +353,9 @@ router.put("/:id", authenticateToken, async (req: any, res: any) => {
           client: true,
         },
       });
+
+      await syncInstallments(tx, orderId);
+      return updated;
     });
 
     res.json(updatedOrder);
@@ -352,9 +365,30 @@ router.put("/:id", authenticateToken, async (req: any, res: any) => {
   }
 });
 
-// Exclui definitivamente um pedido (e seus itens) do vendedor autenticado.
-// O número do pedido excluído não é reaproveitado: o próximo pedido continua
-// a sequência normalmente.
+// Lixeira: lista os pedidos excluídos (podem ser restaurados).
+// Declarada antes de "/:id" para não ser confundida com um identificador.
+router.get("/trash/list", authenticateToken, async (req: any, res: any) => {
+  const sellerId = req.user.sellerId;
+
+  try {
+    const orders = await prisma.order.findMany({
+      where: { sellerId, deletedAt: { not: null } },
+      include: {
+        items: { include: { product: true } },
+        factory: { select: { id: true, name: true } },
+        client: { select: { id: true, companyName: true } },
+      },
+      orderBy: { deletedAt: "desc" },
+    });
+    res.json(orders);
+  } catch (error) {
+    console.error("Erro ao listar lixeira:", error);
+    res.status(500).json({ message: "Erro ao carregar a lixeira. Tente novamente em alguns instantes." });
+  }
+});
+
+// Move o pedido para a lixeira (exclusão reversível). O número do pedido não
+// é reaproveitado: o próximo pedido continua a sequência normalmente.
 router.delete("/:id", authenticateToken, async (req: any, res: any) => {
   const sellerId = req.user.sellerId;
   const orderId = Number(req.params.id);
@@ -364,20 +398,98 @@ router.delete("/:id", authenticateToken, async (req: any, res: any) => {
   }
 
   try {
-    const existing = await prisma.order.findFirst({ where: { id: orderId, sellerId } });
+    const existing = await prisma.order.findFirst({ where: { id: orderId, sellerId, deletedAt: null } });
     if (!existing) {
       return res.status(404).json({ message: "Pedido não encontrado." });
     }
 
+    await prisma.order.update({ where: { id: orderId }, data: { deletedAt: new Date() } });
+    res.status(204).send();
+  } catch (error) {
+    console.error("Erro ao excluir pedido:", error);
+    res.status(500).json({ message: "Erro ao excluir pedido. Tente novamente em alguns instantes." });
+  }
+});
+
+// Restaura um pedido da lixeira.
+router.post("/:id/restore", authenticateToken, async (req: any, res: any) => {
+  const sellerId = req.user.sellerId;
+  const orderId = Number(req.params.id);
+
+  if (!Number.isInteger(orderId) || orderId <= 0) {
+    return res.status(400).json({ message: "Identificador de pedido inválido." });
+  }
+
+  try {
+    const existing = await prisma.order.findFirst({ where: { id: orderId, sellerId, deletedAt: { not: null } } });
+    if (!existing) {
+      return res.status(404).json({ message: "Pedido não encontrado na lixeira." });
+    }
+
+    await prisma.order.update({ where: { id: orderId }, data: { deletedAt: null } });
+    res.json({ message: "Pedido restaurado." });
+  } catch (error) {
+    console.error("Erro ao restaurar pedido:", error);
+    res.status(500).json({ message: "Erro ao restaurar pedido. Tente novamente em alguns instantes." });
+  }
+});
+
+// Exclui definitivamente um pedido que já está na lixeira (não tem volta).
+router.delete("/:id/permanent", authenticateToken, async (req: any, res: any) => {
+  const sellerId = req.user.sellerId;
+  const orderId = Number(req.params.id);
+
+  if (!Number.isInteger(orderId) || orderId <= 0) {
+    return res.status(400).json({ message: "Identificador de pedido inválido." });
+  }
+
+  try {
+    const existing = await prisma.order.findFirst({ where: { id: orderId, sellerId, deletedAt: { not: null } } });
+    if (!existing) {
+      return res.status(404).json({ message: "Pedido não encontrado na lixeira." });
+    }
+
     await prisma.$transaction([
+      prisma.orderInstallment.deleteMany({ where: { orderId } }),
       prisma.orderItem.deleteMany({ where: { orderId } }),
       prisma.order.delete({ where: { id: orderId } }),
     ]);
 
     res.status(204).send();
   } catch (error) {
-    console.error("Erro ao excluir pedido:", error);
+    console.error("Erro ao excluir pedido definitivamente:", error);
     res.status(500).json({ message: "Erro ao excluir pedido. Tente novamente em alguns instantes." });
+  }
+});
+
+// Marca (ou desmarca) a comissão deste pedido como recebida.
+router.patch("/:id/commission-paid", authenticateToken, async (req: any, res: any) => {
+  const sellerId = req.user.sellerId;
+  const orderId = Number(req.params.id);
+  const { paid } = req.body;
+
+  if (!Number.isInteger(orderId) || orderId <= 0) {
+    return res.status(400).json({ message: "Identificador de pedido inválido." });
+  }
+  if (typeof paid !== "boolean") {
+    return res.status(400).json({ message: "O campo 'paid' deve ser verdadeiro ou falso." });
+  }
+
+  try {
+    const existing = await prisma.order.findFirst({ where: { id: orderId, sellerId, deletedAt: null } });
+    if (!existing) {
+      return res.status(404).json({ message: "Pedido não encontrado." });
+    }
+
+    const order = await prisma.order.update({
+      where: { id: orderId },
+      data: { commissionPaidAt: paid ? new Date() : null },
+      select: { id: true, commissionPaidAt: true },
+    });
+    res.json(order);
+  } catch (error) {
+    console.error("Erro ao atualizar comissão do pedido:", error);
+    res.status(500).json({ message: "Erro ao atualizar comissão. Tente novamente em alguns instantes." });
   }
 });
 
@@ -415,7 +527,7 @@ router.post("/:id/send-email", authenticateToken, async (req: any, res: any) => 
 
   try {
     const order = await prisma.order.findFirst({
-      where: { id: orderId, sellerId },
+      where: { id: orderId, sellerId, deletedAt: null },
       include: {
         items: { include: { product: true } },
         seller: { select: { name: true, email: true, phone: true, representation: true } },
